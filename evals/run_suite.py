@@ -64,7 +64,8 @@ def http_json(
             except ValueError:
                 body = raw
             return exc.code, body
-        raise EvaluatorError(f"HTTP {exc.code} em {method} {url}: {raw[:300]}") from exc
+        compact = " ".join(raw.split())[:180]
+        raise EvaluatorError(f"HTTP {exc.code} em {method} {url}: {compact}") from exc
     except Exception as exc:
         raise EvaluatorError(f"Falha de comunicação em {method} {url}: {exc}") from exc
 
