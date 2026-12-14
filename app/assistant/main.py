@@ -54,41 +54,45 @@ def ask(body: AskRequest,
     question = body.question
 
     with telemetry.tracer.start_as_current_span("ask") as span:
+        personal = hr.is_personal(question)
         span.set_attribute("app.tenant_id", tenant_id)
         span.set_attribute("app.employee_id", x_employee_id or "")
+        span.set_attribute("app.is_personal", personal)
         if config.CAPTURE_CONTENT:
             span.set_attribute("app.question", question)
 
-        with telemetry.tracer.start_as_current_span("cache.exact") as cache_span:
-            cache_span.set_attribute("cache.type", "exact")
-            cached = cache.get_exact(question)
-            cache_span.set_attribute("cache.hit", cached is not None)
-        if cached is not None:
-            span.set_attribute("app.origin", "exact_cache")
-            if config.CAPTURE_CONTENT:
-                span.set_attribute("app.answer", cached.get("answer", ""))
-            return {**cached, "origin": "exact_cache"}
+        if not personal:
+            with telemetry.tracer.start_as_current_span("cache.exact") as cache_span:
+                cache_span.set_attribute("cache.type", "exact")
+                cached = cache.get_exact(tenant_id, question)
+                cache_span.set_attribute("cache.hit", cached is not None)
+            if cached is not None:
+                span.set_attribute("app.origin", "exact_cache")
+                if config.CAPTURE_CONTENT:
+                    span.set_attribute("app.answer", cached.get("answer", ""))
+                return {**cached, "origin": "exact_cache"}
 
         with telemetry.tracer.start_as_current_span("llm.embed") as embed_span:
             embed_span.set_attribute("gen_ai.request.model", config.EMBEDDING_MODEL)
             embedding = llm.embed([question])[0]
 
-        with telemetry.tracer.start_as_current_span("cache.semantic") as sem_span:
-            sem_span.set_attribute("cache.type", "semantic")
-            semantic = cache.get_semantic(embedding)
-            sem_span.set_attribute("cache.hit", semantic is not None)
+        if not personal:
+            with telemetry.tracer.start_as_current_span("cache.semantic") as sem_span:
+                sem_span.set_attribute("cache.type", "semantic")
+                semantic = cache.get_semantic(tenant_id, embedding)
+                sem_span.set_attribute("cache.hit", semantic is not None)
+                if semantic is not None:
+                    sem_span.set_attribute("cache.similarity", semantic[1])
             if semantic is not None:
-                sem_span.set_attribute("cache.similarity", semantic[1])
-        if semantic is not None:
-            response, similarity = semantic
-            span.set_attribute("app.origin", "semantic_cache")
-            span.set_attribute("app.semantic_similarity", similarity)
-            if config.CAPTURE_CONTENT:
-                span.set_attribute("app.answer", response.get("answer", ""))
-            return {**response, "origin": "semantic_cache"}
+                response, similarity = semantic
+                span.set_attribute("app.origin", "semantic_cache")
+                span.set_attribute("app.semantic_similarity", similarity)
+                if config.CAPTURE_CONTENT:
+                    span.set_attribute("app.answer", response.get("answer", ""))
+                return {**response, "origin": "semantic_cache"}
 
         employee = None
-        if x_employee_id and hr.is_personal(question):
+        if x_employee_id and personal:
             with telemetry.tracer.start_as_current_span("hr.get_employee") as hr_span:
                 hr_span.set_attribute("app.tenant_id", tenant_id)
                 employee = hr.get_employee(tenant_id, x_employee_id)
@@ -121,8 +125,9 @@ def ask(body: AskRequest,
                    if doc_id in titles]
         response = {"answer": answer, "sources": sources}
 
-        cache.put_exact(question, response)
-        cache.put_semantic(question, embedding, response)
+        if not personal and sources:
+            cache.put_exact(tenant_id, question, response)
+            cache.put_semantic(tenant_id, question, embedding, response)
 
         span.set_attribute("app.origin", "model")
         if config.CAPTURE_CONTENT:
