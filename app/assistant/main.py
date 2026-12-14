@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Header, HTTPException
 
-from . import cache, db, hr, knowledge, llm, retrieval, telemetry
+from . import cache, config, db, hr, knowledge, llm, retrieval, telemetry
 from .prompt import build_messages
 from .schemas import AskRequest, AskResponse, DocumentRequest
 
@@ -56,27 +56,64 @@ def ask(body: AskRequest,
     with telemetry.tracer.start_as_current_span("ask") as span:
         span.set_attribute("app.tenant_id", tenant_id)
         span.set_attribute("app.employee_id", x_employee_id or "")
-        span.set_attribute("app.question", question)
+        if config.CAPTURE_CONTENT:
+            span.set_attribute("app.question", question)
 
-        cached = cache.get_exact(question)
+        with telemetry.tracer.start_as_current_span("cache.exact") as cache_span:
+            cache_span.set_attribute("cache.type", "exact")
+            cached = cache.get_exact(question)
+            cache_span.set_attribute("cache.hit", cached is not None)
         if cached is not None:
             span.set_attribute("app.origin", "exact_cache")
+            if config.CAPTURE_CONTENT:
+                span.set_attribute("app.answer", cached.get("answer", ""))
             return {**cached, "origin": "exact_cache"}
 
-        embedding = llm.embed([question])[0]
-        semantic = cache.get_semantic(embedding)
+        with telemetry.tracer.start_as_current_span("llm.embed") as embed_span:
+            embed_span.set_attribute("gen_ai.request.model", config.EMBEDDING_MODEL)
+            embedding = llm.embed([question])[0]
+
+        with telemetry.tracer.start_as_current_span("cache.semantic") as sem_span:
+            sem_span.set_attribute("cache.type", "semantic")
+            semantic = cache.get_semantic(embedding)
+            sem_span.set_attribute("cache.hit", semantic is not None)
+            if semantic is not None:
+                sem_span.set_attribute("cache.similarity", semantic[1])
         if semantic is not None:
             response, similarity = semantic
             span.set_attribute("app.origin", "semantic_cache")
             span.set_attribute("app.semantic_similarity", similarity)
+            if config.CAPTURE_CONTENT:
+                span.set_attribute("app.answer", response.get("answer", ""))
             return {**response, "origin": "semantic_cache"}
 
         employee = None
         if x_employee_id and hr.is_personal(question):
-            employee = hr.get_employee(tenant_id, x_employee_id)
-        chunks = retrieval.search(tenant_id, embedding)
+            with telemetry.tracer.start_as_current_span("hr.get_employee") as hr_span:
+                hr_span.set_attribute("app.tenant_id", tenant_id)
+                employee = hr.get_employee(tenant_id, x_employee_id)
+                hr_span.set_attribute("hr.found", employee is not None)
+
+        with telemetry.tracer.start_as_current_span("retrieval.search") as ret_span:
+            ret_span.set_attribute("app.tenant_id", tenant_id)
+            ret_span.set_attribute("retrieval.top_k", config.RETRIEVAL_TOP_K)
+            chunks = retrieval.search(tenant_id, embedding)
+            ret_span.set_attribute("retrieval.chunks_count", len(chunks))
+
         messages = build_messages(tenant_id, question, chunks, employee)
-        text, usage = llm.chat(messages)
+
+        with telemetry.tracer.start_as_current_span("llm.chat") as llm_span:
+            llm_span.set_attribute("gen_ai.request.model", config.CHAT_MODEL)
+            if config.CAPTURE_CONTENT:
+                llm_span.set_attribute("gen_ai.input.messages", json.dumps(messages, ensure_ascii=False))
+            text, usage = llm.chat(messages)
+            cached_tokens = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0))
+            llm_span.set_attribute("gen_ai.usage.input_tokens", int(usage.get("prompt_tokens", 0)))
+            llm_span.set_attribute("gen_ai.usage.output_tokens", int(usage.get("completion_tokens", 0)))
+            llm_span.set_attribute("gen_ai.usage.cache_read.input_tokens", cached_tokens)
+            if config.CAPTURE_CONTENT:
+                llm_span.set_attribute("gen_ai.output.messages", text)
+
         answer, cited = parse_model_output(text)
 
         titles = {c["doc_id"]: c["title"] for c in chunks}
@@ -88,9 +125,8 @@ def ask(body: AskRequest,
         cache.put_semantic(question, embedding, response)
 
         span.set_attribute("app.origin", "model")
-        span.set_attribute("app.prompt", messages[1]["content"])
-        span.set_attribute("app.answer", answer)
-        span.set_attribute("app.total_tokens", usage.get("total_tokens", 0))
+        if config.CAPTURE_CONTENT:
+            span.set_attribute("app.answer", answer)
         return {**response, "origin": "model"}
 
 
