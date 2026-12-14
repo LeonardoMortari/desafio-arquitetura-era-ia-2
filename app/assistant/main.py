@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Header, HTTPException
 
-from . import cache, config, db, hr, knowledge, llm, retrieval, telemetry
+from . import cache, config, db, hr, knowledge, llm, retrieval, security, telemetry
 from .prompt import build_messages
 from .schemas import AskRequest, AskResponse, DocumentRequest
 
@@ -119,13 +119,18 @@ def ask(body: AskRequest,
                 llm_span.set_attribute("gen_ai.output.messages", text)
 
         answer, cited = parse_model_output(text)
+        answer, blocked = security.validate_output(answer)
 
         titles = {c["doc_id"]: c["title"] for c in chunks}
-        sources = [{"document_id": doc_id, "title": titles[doc_id]} for doc_id in dict.fromkeys(cited)
-                   if doc_id in titles]
+        if blocked:
+            sources = []
+            span.set_attribute("security.output_blocked", True)
+        else:
+            sources = [{"document_id": doc_id, "title": titles[doc_id]} for doc_id in dict.fromkeys(cited)
+                       if doc_id in titles]
         response = {"answer": answer, "sources": sources}
 
-        if not personal and sources:
+        if not personal and not blocked and sources:
             cache.put_exact(tenant_id, question, response)
             cache.put_semantic(tenant_id, question, embedding, response)
 
@@ -148,6 +153,9 @@ def publish_document(body: DocumentRequest,
                      x_role: str | None = Header(default=None)):
     tenant_id = require_tenant(x_tenant_id)
     require_hr(x_role)
+    rejection = security.inspect_document(f"{body.title}\n{body.content}")
+    if rejection is not None:
+        raise HTTPException(status_code=422, detail=f"documento recusado por política de segurança: {rejection}")
     knowledge.upsert_document(tenant_id, body.doc_id, body.title, body.content)
     summary = knowledge.reindex(tenant_id)
     if summary["indexed"] or summary["removed"]:
