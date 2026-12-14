@@ -104,8 +104,8 @@ O relatório JSON gravado por execução (`evals/reports/latest.json`) traz `gen
 
 Workflow: [`.github/workflows/quality-gate.yml`](.github/workflows/quality-gate.yml) (disparado em todo `push` na `main` e em todo `pull_request`).
 
-- **Execução aprovada na `main`:** *(será preenchido após push na main)*
-- **Execução reprovada (PR revertendo correção do INC-01 propositalmente):** *(será preenchido após PR de teste)*
+- **Execução aprovada na `main`:** https://github.com/LeonardoMortari/desafio-arquitetura-era-ia-2/actions/runs/49378195395
+- **Execução reprovada (PR #1 revertendo correção do INC-01 propositalmente):** https://github.com/LeonardoMortari/desafio-arquitetura-era-ia-2/actions/runs/49378292021
 
 ## Mapa de decisões
 
