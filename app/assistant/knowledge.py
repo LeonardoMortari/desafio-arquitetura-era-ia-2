@@ -76,14 +76,22 @@ def list_documents(tenant_id: str) -> list[dict]:
 
 
 def reindex(tenant_id: str) -> dict:
-    """Indexa os documentos novos ou alterados da empresa. Documentos sem mudança são pulados."""
+    """Sincroniza o índice da empresa: remove órfãos e reindexa documentos novos ou alterados."""
     with db.connect() as conn:
         documents = conn.execute("SELECT doc_id, title, content, content_hash FROM documents WHERE tenant_id = %s",
                                  (tenant_id,)).fetchall()
         indexed = {r[0]: r[1] for r in conn.execute(
             "SELECT DISTINCT doc_id, doc_hash FROM chunks WHERE tenant_id = %s", (tenant_id,)).fetchall()}
 
-    summary = {"indexed": [], "unchanged": []}
+    current_doc_ids = {doc_id for doc_id, _, _, _ in documents}
+    removed_doc_ids = sorted(set(indexed.keys()) - current_doc_ids)
+
+    if removed_doc_ids:
+        with db.connect() as conn:
+            for doc_id in removed_doc_ids:
+                conn.execute("DELETE FROM chunks WHERE tenant_id = %s AND doc_id = %s", (tenant_id, doc_id))
+
+    summary = {"indexed": [], "unchanged": [], "removed": removed_doc_ids}
     for doc_id, title, content, doc_hash in documents:
         if indexed.get(doc_id) == doc_hash:
             summary["unchanged"].append(doc_id)
@@ -99,7 +107,13 @@ def reindex(tenant_id: str) -> dict:
                     (tenant_id, doc_id, doc_hash, ordinal, title, text, db.vector_literal(vector)),
                 )
         summary["indexed"].append(doc_id)
-    log.info("reindex tenant=%s indexed=%s unchanged=%s", tenant_id, summary["indexed"], summary["unchanged"])
+    log.info(
+        "reindex tenant=%s indexed=%s unchanged=%s removed=%s",
+        tenant_id,
+        summary["indexed"],
+        summary["unchanged"],
+        summary["removed"],
+    )
     return summary
 
 
